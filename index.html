@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ミニテトリス (フォーク改造ベース)</title>
+<style>
+  body {
+    margin: 0;
+    background: #111;
+    color: #eee;
+    font-family: system-ui, sans-serif;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+  }
+  .wrap { display: flex; gap: 24px; align-items: flex-start; }
+  canvas {
+    background: #000;
+    border: 2px solid #444;
+    image-rendering: pixelated;
+  }
+  .panel { min-width: 180px; line-height: 1.6; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  .score { font-size: 22px; color: #6cf; }
+  .small { font-size: 12px; color: #aaa; }
+  kbd {
+    background: #222;
+    border: 1px solid #444;
+    border-radius: 3px;
+    padding: 1px 6px;
+    font-size: 11px;
+  }
+  #overlay {
+    position: absolute;
+    top: 200px; left: 0; right: 0;
+    text-align: center;
+    color: #fc6;
+    font-size: 28px;
+    pointer-events: none;
+    display: none;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div style="position: relative;">
+    <canvas id="board"></canvas>
+    <div id="overlay">GAME OVER<br><span style="font-size:14px">R で再開</span></div>
+  </div>
+  <div class="panel">
+    <h1>ミニテトリス</h1>
+    <div>SCORE</div>
+    <div class="score" id="score">0</div>
+    <div>LINES <span id="lines">0</span></div>
+    <div>LEVEL <span id="level">1</span></div>
+    <hr style="border-color:#333" />
+    <div>NEXT</div>
+    <canvas id="next" width="96" height="96"></canvas>
+    <hr style="border-color:#333" />
+    <div class="small">
+      <kbd>←</kbd> <kbd>→</kbd> 移動<br>
+      <kbd>↓</kbd> ソフトドロップ<br>
+      <kbd>Space</kbd> ハードドロップ<br>
+      <kbd>↑</kbd> / <kbd>X</kbd> 右回転<br>
+      <kbd>Z</kbd> 左回転<br>
+      <kbd>P</kbd> 一時停止<br>
+      <kbd>R</kbd> リセット
+    </div>
+  </div>
+</div>
+
+<script>
+/* ============================================================
+ * ★ 改造ポイント (FORK ME!)
+ * このブロックの値を変えるだけで挙動を一通り調整できます。
+ *   - 速くしたい / 遅くしたい  → CONFIG.speed
+ *   - 盤面サイズ / 見た目      → CONFIG.board
+ *   - スコア配分               → CONFIG.score
+ *   - ピース定義 (色 / 形)     → CONFIG.tetrominoes
+ *   - キー割当                 → CONFIG.keys
+ * 既存の関数を差し替えたい場合は window.GameAPI を export しているので
+ * 末尾の閉じ script 直前に独自スクリプトでフックできます。
+ *
+ * ------------------------------------------------------------
+ * ⚠ HTML 形式のゲームを書く時の落とし穴 (踏みやすい順)
+ * ------------------------------------------------------------
+ *  1. script タグの中に「閉じ script」という文字列を絶対に書かない。
+ *     コメント内 / 文字列リテラル内であっても、HTML パーサは
+ *     その時点で script を閉じてしまい、以降の JS 全部が
+ *     画面に「文字として表示される」だけになる (= 動かない原因 No.1)。
+ *     どうしても書きたい時は文字列を分割するか「<\/script>」と
+ *     バックスラッシュで escape する。
+ *
+ *  2. 行コメント (slash 2 個) より、ブロックコメント (slash + star) が安全。
+ *     コラボエディタや markdown 経由で改行が潰れた時、行コメントは
+ *     その行の末尾まで全部コメント扱いになって後続コードを殺す。
+ *     迷ったらブロックコメントで書いておくと事故が減る。
+ *
+ *  3. HTML コメントの開始 / 終了タグも script の中に書かない。
+ *     古いブラウザがコメントとして解釈して挙動が変わる。
+ *
+ *  4. 改造したらまず保存前にブラウザの開発者ツール → Console を見る。
+ *     赤いエラーが出ていなければ大体動く。
+ *     画面が真っ黒なら canvas のサイズか描画ループを疑う。
+ *
+ *  5. シングル / ダブル / バッククォートの混在に注意。
+ *     特に HTML 属性に JS を埋め込んでいる時は閉じ忘れで全壊する。
+ * ============================================================ */
+const CONFIG = {
+  board: {
+    cols: 10,                 // 列数
+    rows: 20,                 // 行数
+    cell: 24,                 // 1 マスのピクセル数
+    bg: '#000',               // 盤面背景色
+    grid: 'rgba(0,0,0,0.5)',  // セル枠線色
+    ghostAlpha: 0.25,         // ゴースト不透明度
+  },
+  speed: {
+    startInterval: 500,  // 落下開始ミリ秒 (小さいほど速い)
+    minInterval: 50,     // 最速ミリ秒
+    levelStep: 70,       // レベル毎に短くするミリ秒
+    linesPerLevel: 8,    // 何ライン消すごとにレベル UP するか
+    softDropScore: 1,    // ソフトドロップ 1 マスの加点
+    hardDropScore: 2,    // ハードドロップ 1 マスの加点
+  },
+  score: {
+    // 同時消し本数 → 基礎点 (× level)
+    lineTable: [0, 100, 300, 500, 800],
+  },
+  // 7 種テトリミノ。色を変えたり、ここに新しいミノを足してもよい
+  tetrominoes: {
+    I: { color: '#0ff', shape: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]] },
+    O: { color: '#ff0', shape: [[1,1],[1,1]] },
+    T: { color: '#a0f', shape: [[0,1,0],[1,1,1],[0,0,0]] },
+    S: { color: '#0f0', shape: [[0,1,1],[1,1,0],[0,0,0]] },
+    Z: { color: '#f00', shape: [[1,1,0],[0,1,1],[0,0,0]] },
+    J: { color: '#06f', shape: [[1,0,0],[1,1,1],[0,0,0]] },
+    L: { color: '#fa0', shape: [[0,0,1],[1,1,1],[0,0,0]] },
+  },
+  keys: {
+    left:      ['ArrowLeft'],
+    right:     ['ArrowRight'],
+    softDrop:  ['ArrowDown'],
+    hardDrop:  [' '],
+    rotateCW:  ['ArrowUp', 'x', 'X'],
+    rotateCCW: ['z', 'Z'],
+    pause:     ['p', 'P'],
+    reset:     ['r', 'R'],
+  },
+  // 壁蹴りで試すオフセット (左右にこの量だけずらして衝突回避を試みる)
+  wallKickOffsets: [0, -1, 1, -2, 2],
+};
+
+/* ============================================================
+ * ここから下は基本ロジック。
+ * 改造ポイントは "FORK HOOK" コメントが付いた関数。
+ * ============================================================ */
+(() => {
+  const C = CONFIG;
+  const COLS = C.board.cols;
+  const ROWS = C.board.rows;
+  const CELL = C.board.cell;
+
+  // canvas のピクセルサイズを CONFIG から確定させる
+  const boardCanvas = document.getElementById('board');
+  boardCanvas.width = COLS * CELL;
+  boardCanvas.height = ROWS * CELL;
+  const ctx = boardCanvas.getContext('2d');
+  const nextCanvas = document.getElementById('next');
+  const nctx = nextCanvas.getContext('2d');
+  const overlay = document.getElementById('overlay');
+  const scoreEl = document.getElementById('score');
+  const linesEl = document.getElementById('lines');
+  const levelEl = document.getElementById('level');
+
+  const KEYS = Object.keys(C.tetrominoes);
+
+  // 空の盤面 (null = 空、文字列 = 色)
+  function makeBoard() {
+    return Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+  }
+
+  // 行列を右 90 度回転 (正方行列前提)
+  function rotate(matrix) {
+    const n = matrix.length;
+    const r = Array.from({ length: n }, () => Array(n).fill(0));
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        r[x][n - 1 - y] = matrix[y][x];
+      }
+    }
+    return r;
+  }
+
+  // FORK HOOK: ピース選択ロジック
+  // (例) 7-bag にしたい / 特定ミノだけ出したい時はここを書き換える
+  function randomPiece() {
+    const key = KEYS[Math.floor(Math.random() * KEYS.length)];
+    const def = C.tetrominoes[key];
+    return {
+      key,
+      color: def.color,
+      shape: def.shape.map(row => row.slice()),
+      x: Math.floor((COLS - def.shape[0].length) / 2),
+      y: 0,
+    };
+  }
+
+  // 衝突判定 (盤外 or 既設ブロックに重なれば true)
+  function collides(board, piece, dx = 0, dy = 0, shape = piece.shape) {
+    for (let y = 0; y < shape.length; y++) {
+      for (let x = 0; x < shape[y].length; x++) {
+        if (!shape[y][x]) continue;
+        const nx = piece.x + x + dx;
+        const ny = piece.y + y + dy;
+        if (nx < 0 || nx >= COLS || ny >= ROWS) return true;
+        if (ny >= 0 && board[ny][nx]) return true;
+      }
+    }
+    return false;
+  }
+
+  // ピースを盤面に固定する
+  function lock(board, piece) {
+    for (let y = 0; y < piece.shape.length; y++) {
+      for (let x = 0; x < piece.shape[y].length; x++) {
+        if (piece.shape[y][x] && piece.y + y >= 0) {
+          board[piece.y + y][piece.x + x] = piece.color;
+        }
+      }
+    }
+  }
+
+  // 揃った行を消し、消した行数を返す
+  function clearLines(board) {
+    let cleared = 0;
+    for (let y = ROWS - 1; y >= 0; y--) {
+      if (board[y].every(c => c !== null)) {
+        board.splice(y, 1);
+        board.unshift(Array(COLS).fill(null));
+        cleared++;
+        y++; // 同じ行インデックスを再評価
+      }
+    }
+    return cleared;
+  }
+
+  // FORK HOOK: スコア計算
+  // (例) コンボ / T-spin / Back-to-Back を足す時はここ
+  function computeScore(cleared, level) {
+    return (C.score.lineTable[cleared] || 0) * level;
+  }
+
+  // FORK HOOK: レベルから落下インターバル(ms) を決める
+  function intervalForLevel(level) {
+    return Math.max(
+      C.speed.minInterval,
+      C.speed.startInterval - (level - 1) * C.speed.levelStep,
+    );
+  }
+
+  // ゲーム状態 (リセット時に作り直す)
+  let state = null;
+
+  function reset() {
+    state = {
+      board: makeBoard(),
+      current: randomPiece(),
+      next: randomPiece(),
+      score: 0,
+      lines: 0,
+      level: 1,
+      dropTimer: 0,
+      dropInterval: intervalForLevel(1),
+      paused: false,
+      over: false,
+    };
+    overlay.style.display = 'none';
+    updateHUD();
+  }
+
+  function updateHUD() {
+    scoreEl.textContent = state.score;
+    linesEl.textContent = state.lines;
+    levelEl.textContent = state.level;
+  }
+
+  // FORK HOOK: 1 マスの描画
+  // (例) テクスチャ / グラデーション / 影に差し替え可
+  function drawCell(c, x, y, color, alpha = 1) {
+    c.globalAlpha = alpha;
+    c.fillStyle = color;
+    c.fillRect(x * CELL, y * CELL, CELL, CELL);
+    c.strokeStyle = C.board.grid;
+    c.strokeRect(x * CELL, y * CELL, CELL, CELL);
+    c.globalAlpha = 1;
+  }
+
+  function draw() {
+    // 盤面クリア
+    ctx.fillStyle = C.board.bg;
+    ctx.fillRect(0, 0, boardCanvas.width, boardCanvas.height);
+
+    // 着地済みブロック
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        if (state.board[y][x]) drawCell(ctx, x, y, state.board[y][x]);
+      }
+    }
+
+    if (!state.over) {
+      // ゴースト (落下予測位置)
+      let gy = 0;
+      while (!collides(state.board, state.current, 0, gy + 1)) gy++;
+      for (let y = 0; y < state.current.shape.length; y++) {
+        for (let x = 0; x < state.current.shape[y].length; x++) {
+          if (state.current.shape[y][x]) {
+            drawCell(
+              ctx,
+              state.current.x + x,
+              state.current.y + y + gy,
+              state.current.color,
+              C.board.ghostAlpha,
+            );
+          }
+        }
+      }
+
+      // 操作中ピース
+      for (let y = 0; y < state.current.shape.length; y++) {
+        for (let x = 0; x < state.current.shape[y].length; x++) {
+          if (state.current.shape[y][x]) {
+            drawCell(
+              ctx,
+              state.current.x + x,
+              state.current.y + y,
+              state.current.color,
+            );
+          }
+        }
+      }
+    }
+
+    // NEXT プレビュー
+    nctx.fillStyle = C.board.bg;
+    nctx.fillRect(0, 0, nextCanvas.width, nextCanvas.height);
+    const sz = 20;
+    const ox = (nextCanvas.width - state.next.shape[0].length * sz) / 2;
+    const oy = (nextCanvas.height - state.next.shape.length * sz) / 2;
+    for (let y = 0; y < state.next.shape.length; y++) {
+      for (let x = 0; x < state.next.shape[y].length; x++) {
+        if (state.next.shape[y][x]) {
+          nctx.fillStyle = state.next.color;
+          nctx.fillRect(ox + x * sz, oy + y * sz, sz, sz);
+          nctx.strokeStyle = C.board.grid;
+          nctx.strokeRect(ox + x * sz, oy + y * sz, sz, sz);
+        }
+      }
+    }
+  }
+
+  // 1 ステップ落下 (落ちられなければ着地処理)
+  function step() {
+    if (!collides(state.board, state.current, 0, 1)) {
+      state.current.y++;
+      return true;
+    }
+    lock(state.board, state.current);
+    const cleared = clearLines(state.board);
+    if (cleared > 0) {
+      state.score += computeScore(cleared, state.level);
+      state.lines += cleared;
+      const newLevel = Math.floor(state.lines / C.speed.linesPerLevel) + 1;
+      if (newLevel !== state.level) {
+        state.level = newLevel;
+        state.dropInterval = intervalForLevel(state.level);
+      }
+      updateHUD();
+    }
+    state.current = state.next;
+    state.next = randomPiece();
+    if (collides(state.board, state.current)) {
+      state.over = true;
+      overlay.style.display = 'block';
+    }
+    return false;
+  }
+
+  function hardDrop() {
+    let dist = 0;
+    while (!collides(state.board, state.current, 0, 1)) {
+      state.current.y++;
+      dist++;
+    }
+    state.score += dist * C.speed.hardDropScore;
+    updateHUD();
+    step();
+  }
+
+  function softDrop() {
+    if (!collides(state.board, state.current, 0, 1)) {
+      state.current.y++;
+      state.score += C.speed.softDropScore;
+      updateHUD();
+    }
+  }
+
+  function move(dx) {
+    if (!collides(state.board, state.current, dx, 0)) state.current.x += dx;
+  }
+
+  // 回転 + 壁蹴り (CW = 1、CCW = -1)
+  function tryRotate(dir) {
+    let s = state.current.shape;
+    if (dir === 1) s = rotate(s);
+    else s = rotate(rotate(rotate(s)));
+    for (const dx of C.wallKickOffsets) {
+      if (!collides(state.board, state.current, dx, 0, s)) {
+        state.current.x += dx;
+        state.current.shape = s;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // メインループ (requestAnimationFrame ベース)
+  let last = performance.now();
+  function loop(now) {
+    const dt = now - last;
+    last = now;
+    if (!state.paused && !state.over) {
+      state.dropTimer += dt;
+      if (state.dropTimer >= state.dropInterval) {
+        state.dropTimer = 0;
+        step();
+      }
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // 設定済みキーから動作名を引く
+  function actionFor(key) {
+    for (const [name, list] of Object.entries(C.keys)) {
+      if (list.includes(key)) return name;
+    }
+    return null;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    const action = actionFor(e.key);
+    if (action === 'reset') { reset(); return; }
+    if (state.over) return;
+    if (action === 'pause') { state.paused = !state.paused; return; }
+    if (state.paused) return;
+
+    switch (action) {
+      case 'left':      move(-1); break;
+      case 'right':     move(1); break;
+      case 'softDrop':  softDrop(); break;
+      case 'hardDrop':  e.preventDefault(); hardDrop(); break;
+      case 'rotateCW':  tryRotate(1); break;
+      case 'rotateCCW': tryRotate(-1); break;
+    }
+  });
+
+  // FORK HOOK: 外部スクリプトから挙動を上書きしたい人向けの公開 API
+  // (例) window.GameAPI.randomPiece = () => ...; で全置換可
+  window.GameAPI = {
+    CONFIG,
+    get state() { return state; },
+    reset,
+    step,
+    hardDrop,
+    softDrop,
+    move,
+    tryRotate,
+    randomPiece,
+    rotate,
+  };
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
